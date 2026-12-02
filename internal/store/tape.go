@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Tape is a second SQLite file for the bulky microstructure data: raw public trades per minute
@@ -26,7 +27,8 @@ CREATE TABLE IF NOT EXISTS book_1m(inst_id TEXT NOT NULL, ts INTEGER NOT NULL, m
 `
 
 func OpenTape(path string) (*Tape, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(10000)")
+	// busy_timeout is longer than the main DB's: retention batches and live writers share this file (#21).
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(30000)")
 	if err != nil {
 		return nil, err
 	}
@@ -214,26 +216,38 @@ func (t *Tape) BookMins(instID string, from, to int64) ([]BookMin, error) {
 	return out, rows.Err()
 }
 
+// Retention deletes run in short batches so the write lock is never held long enough for the live
+// writers (trades, walls, book minutes) to hit busy_timeout and drop a flush: one unbounded DELETE
+// of ~20k trade minutes held it for over 10 s on a slow cloud disk (#21).
+var (
+	pruneBatch = 500                   // rows per delete transaction
+	pruneGap   = 50 * time.Millisecond // pause between batches so waiting writers get the lock
+)
+
 // Prune deletes trades older than tapeBefore and walls / book minutes older than restBefore.
 func (t *Tape) Prune(tapeBefore, restBefore int64) (int64, error) {
 	var total int64
 	for _, q := range []struct {
 		sql string
 		arg int64
-	}{{`DELETE FROM tape WHERE ts<?`, tapeBefore}, {`DELETE FROM walls WHERE t1<?`, restBefore}, {`DELETE FROM book_1m WHERE ts<?`, restBefore}} {
-		r, err := t.DB.Exec(q.sql, q.arg)
+	}{
+		{`DELETE FROM tape WHERE rowid IN (SELECT rowid FROM tape WHERE ts<? LIMIT ?)`, tapeBefore},
+		{`DELETE FROM walls WHERE id IN (SELECT id FROM walls WHERE t1<? LIMIT ?)`, restBefore},
+		// book_1m is WITHOUT ROWID: batch by its primary key.
+		{`DELETE FROM book_1m WHERE (inst_id, ts) IN (SELECT inst_id, ts FROM book_1m WHERE ts<? LIMIT ?)`, restBefore},
+	} {
+		n, err := t.deleteBatches(q.sql, q.arg)
+		total += n
 		if err != nil {
 			return total, err
 		}
-		n, _ := r.RowsAffected()
-		total += n
 	}
 	return total, nil
 }
 
 // PruneExcept deletes trade minutes older than before of every instrument not in keep.
 func (t *Tape) PruneExcept(keep []string, before int64) (int64, error) {
-	q := `DELETE FROM tape WHERE ts<?`
+	q := `SELECT rowid FROM tape WHERE ts<?`
 	args := []any{before}
 	if len(keep) > 0 {
 		q += ` AND inst_id NOT IN (?` + strings.Repeat(`,?`, len(keep)-1) + `)`
@@ -241,11 +255,26 @@ func (t *Tape) PruneExcept(keep []string, before int64) (int64, error) {
 			args = append(args, id)
 		}
 	}
-	r, err := t.DB.Exec(q, args...)
-	if err != nil {
-		return 0, err
+	return t.deleteBatches(`DELETE FROM tape WHERE rowid IN (`+q+` LIMIT ?)`, args...)
+}
+
+// deleteBatches runs a DELETE whose last placeholder is the batch size until a batch comes back
+// short, pausing between batches. Each Exec is its own transaction.
+func (t *Tape) deleteBatches(q string, args ...any) (int64, error) {
+	args = append(args, pruneBatch)
+	var total int64
+	for {
+		r, err := t.DB.Exec(q, args...)
+		if err != nil {
+			return total, err
+		}
+		n, _ := r.RowsAffected()
+		total += n
+		if n < int64(pruneBatch) {
+			return total, nil
+		}
+		time.Sleep(pruneGap)
 	}
-	return r.RowsAffected()
 }
 
 // RecentTape returns the newest stored minute per instrument among minutes at/after since.
