@@ -599,11 +599,13 @@ func (s *Service) execute(ctx context.Context, id int64) (Proposal, error) {
 			s.audit(id, "warning", w, "okx")
 		}
 		s.emit(StatusExecuted, id)
-		s.queueSteer(id, StatusExecuted) // composed when delivered, so it shows the position after applyFill
 		if !limit {
 			q, _ := s.get(id)
 			s.applyFill(ectx, q, z.Contracts, px)
 		}
+		// Queue the message only after the fill is booked: dry run delivers it at once on a goroutine,
+		// and it must show the position after the fill (#22).
+		s.queueSteer(id, StatusExecuted)
 	}
 	return s.get(id)
 }
