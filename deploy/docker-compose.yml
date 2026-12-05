@@ -56,10 +56,12 @@ services:
     restart: unless-stopped
     network_mode: host
     user: "65532:65532"
+    # The model runs in agentd on the host (127.0.0.1:8795: shared credential + residential proxy); this file holds
+    # ctg's tenant token, AGENTD_TOKEN=… (written by the agentd setup, mode 600). Our own tools are served on 127.0.0.1:8687.
+    env_file: ./data/agentd.env
     environment:
       CTG_RUN_DIR: /run/ctg
-      CTG_AI_PROXY: http://127.0.0.1:10809
-      HOME: /home/agent                                # chat session transcripts (resume across turns and restarts)
+      HOME: /home/agent
     tmpfs: [/tmp]
     volumes:
       - ./data/run:/run/ctg

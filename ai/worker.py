@@ -2,9 +2,10 @@
 
 Protocol: NDJSON over $CTG_RUN_DIR/ai.sock (docs/trading-design.md §5 plus the additive messages
 documented in internal/aigate/worker.go). The worker connects (reconnecting with backoff), says
-hello, receives the credential and model in ``config`` messages and handles up to MAX_INFLIGHT
-calls concurrently. Every Anthropic request goes through the proxy in CTG_AI_PROXY; without a
-working proxy the worker reports itself not ready and refuses all calls (never direct).
+hello, receives the model and the agent's tool endpoints in ``config`` messages and handles up to MAX_INFLIGHT
+calls concurrently. The model runs in agentd (agentd.py: the host's shared Claude runtime, which holds the
+credential and sends every request through the residential proxy); while agentd is unreachable or has no
+credential the worker reports itself not ready and refuses all calls.
 """
 
 from __future__ import annotations
@@ -13,22 +14,22 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
-import urllib.error
-import urllib.request
 from typing import Any, Awaitable, Callable
 
+import agentd
 import llm
+import mcp_http
 
 PROTOCOL = "1"
 MAX_INFLIGHT = 3
 MAX_CHATS = 2  # chat turns run long; they get their own slots so reviews are never queued behind them
 MAX_LINE = 16 << 20
-HELLO_URL = "https://api.anthropic.com/api/hello"
-PROXY_OK_INTERVAL = 60.0
-PROXY_FAIL_INTERVAL = 10.0
+AGENTD_OK_INTERVAL = 60.0
+AGENTD_FAIL_INTERVAL = 10.0
 IDLE_TIMEOUT = 60.0  # Go pings every 15 s; silence for this long means a dead connection
 
 log = logging.getLogger("ctg-ai")
@@ -43,49 +44,46 @@ def sdk_versions() -> tuple[str, str]:
         return "", ""
 
 
-def scrub(msg: str, *secrets: str) -> str:
-    for s in secrets:
-        if s and len(s) >= 8:
-            msg = msg.replace(s, "***")
-    return msg[:1000]
+_KEY_RE = re.compile(r"sk-ant-[a-z0-9]+-[A-Za-z0-9_\-]{8,}")
 
 
-# ---------- proxy health ----------
+def scrub(msg: str) -> str:
+    """Anthropic keys out of an error text (defence in depth: errors may echo one)."""
+    return _KEY_RE.sub("***", msg)[:1000]
 
 
-def hello_through_proxy(proxy: str, timeout: float = 10.0) -> None:
-    """GET https://api.anthropic.com/api/hello through the proxy; raises unless HTTP 200."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    try:
-        with opener.open(HELLO_URL, timeout=timeout) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"proxy check: HTTP {resp.status}")
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"proxy check: HTTP {e.code}") from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"proxy check: {e.reason}") from e
+# ---------- agentd health ----------
 
 
-class ProxyGate:
-    """Tracks whether the configured proxy reaches the Anthropic API.
+async def agentd_health() -> str:
+    """The credential label agentd reports ("订阅 …7gAA"); raises unless agentd is up and has a credential."""
+    h = await agentd.health()
+    if not h.get("ok"):
+        c = h.get("credential") or {}
+        raise RuntimeError("agentd has no credential" + (f": {c['error']}" if c.get("error") else ""))
+    return agentd.credential_label(h)
+
+
+class AgentdGate:
+    """Tracks whether agentd answers and holds a credential.
 
     Checked before declaring ready, every 60 s while healthy, every 10 s while failing, and right
     after any call that failed with a connection-like error.
     """
 
-    def __init__(self, proxy: str, check: Callable[[str, float], None] = hello_through_proxy,
-                 ok_interval: float = PROXY_OK_INTERVAL, fail_interval: float = PROXY_FAIL_INTERVAL, timeout: float = 10.0):
-        self.proxy = (proxy or "").strip()
+    def __init__(self, check: Callable[[], Awaitable[str]] = agentd_health,
+                 ok_interval: float = AGENTD_OK_INTERVAL, fail_interval: float = AGENTD_FAIL_INTERVAL):
         self.check = check
-        self.ok_interval, self.fail_interval, self.timeout = ok_interval, fail_interval, timeout
+        self.ok_interval, self.fail_interval = ok_interval, fail_interval
         self.ok = False
-        self.error = "" if self.proxy else "no proxy configured (set CTG_AI_PROXY)"
+        self.error = "" if agentd.AGENTD_TOKEN else "AGENTD_TOKEN is not set"
+        self.credential = ""
         self.on_change: Callable[[], None] | None = None
         self._wake = asyncio.Event()
 
     @property
     def configured(self) -> bool:
-        return bool(self.proxy)
+        return bool(agentd.AGENTD_TOKEN)
 
     @property
     def ready(self) -> bool:
@@ -95,17 +93,16 @@ class ProxyGate:
         if not self.configured:
             return False
         try:
-            await asyncio.get_running_loop().run_in_executor(None, self.check, self.proxy, self.timeout)
-            ok, err = True, ""
+            cred, ok, err = await self.check(), True, ""
         except Exception as e:  # noqa: BLE001 - any failure means not ready
-            ok, err = False, str(e) or type(e).__name__
-        changed = ok != self.ok or err != self.error
-        self.ok, self.error = ok, err
+            cred, ok, err = self.credential, False, str(e) or type(e).__name__
+        changed = ok != self.ok or err != self.error or cred != self.credential
+        self.ok, self.error, self.credential = ok, err, cred
         if changed:
             if ok:
-                log.info("proxy check ok")
+                log.info("agentd ok (%s)", cred)
             else:
-                log.error("proxy check failed: %s", err)
+                log.error("agentd check failed: %s", err)
             if self.on_change:
                 self.on_change()
         return ok
@@ -115,7 +112,7 @@ class ProxyGate:
 
     async def run(self) -> None:
         if not self.configured:
-            log.error("CTG_AI_PROXY is not set: refusing all calls (no direct connections)")
+            log.error("AGENTD_TOKEN is not set: refusing all calls")
             return
         while True:
             await self.check_now()
@@ -130,7 +127,7 @@ class ProxyGate:
 
 
 class Worker:
-    def __init__(self, socket_path: str, gate: ProxyGate, calls: Any = llm, max_inflight: int = MAX_INFLIGHT):
+    def __init__(self, socket_path: str, gate: AgentdGate, calls: Any = llm, max_inflight: int = MAX_INFLIGHT):
         self.socket_path = socket_path
         self.gate = gate
         self.calls = calls  # module-like: review, reflect, test, chat coroutines
@@ -159,7 +156,8 @@ class Worker:
                 pass
 
     def status_fields(self) -> dict[str, Any]:
-        return {"ready": self.gate.ready, "proxyOk": self.gate.ok, "proxyError": self.gate.error}
+        # proxyOk / proxyError keep their names for Go: they now say whether agentd (and through it the proxy) is usable
+        return {"ready": self.gate.ready, "proxyOk": self.gate.ok, "proxyError": self.gate.error, "credential": self.gate.credential}
 
     def _status_changed(self) -> None:
         if self.writer is not None:
@@ -209,10 +207,8 @@ class Worker:
         if kind == "ping":
             await self.send({"type": "pong"})
         elif kind == "config":
-            self.config = {"credential": msg.get("credential"), "model": msg.get("model") or llm.DEFAULT_MODEL,
-                           "effort": msg.get("effort"), "agent": msg.get("agent") or {}}
-            cred = self.config["credential"] or {}
-            log.info("config: model %s, credential %s", self.config["model"], cred.get("kind") or "none")
+            self.config = {"model": msg.get("model") or llm.DEFAULT_MODEL, "effort": msg.get("effort"), "agent": msg.get("agent") or {}}
+            log.info("config: model %s", self.config["model"])
         elif kind == "cancel":
             t = self.tasks.pop(str(msg.get("id")), None)
             if t:
@@ -239,12 +235,9 @@ class Worker:
 
     def refusal(self) -> str:
         if not self.gate.configured:
-            return "no proxy configured"
+            return "AGENTD_TOKEN is not set"
         if not self.gate.ok:
-            return "proxy not healthy: " + (self.gate.error or "not checked yet")
-        cred = self.config.get("credential") or {}
-        if not cred.get("value"):
-            return "no credential configured"
+            return "agentd not usable: " + (self.gate.error or "not checked yet")
         return ""
 
     def timeout_for(self, msg: dict, default: float) -> float:
@@ -255,7 +248,6 @@ class Worker:
 
     async def handle(self, kind: str, cid: str, msg: dict) -> None:
         config = dict(self.config)  # snapshot: a config change does not affect a running call
-        secret = (config.get("credential") or {}).get("value", "")
         timeout = self.timeout_for(msg, {"reflect": 300.0, "chat": 600.0}.get(kind, 90.0))
         try:
             out = await asyncio.wait_for(self._run(kind, msg, config), timeout)
@@ -267,7 +259,7 @@ class Worker:
         except Exception as e:  # noqa: BLE001 - report every failure to Go
             if getattr(e, "network", False):
                 self.gate.recheck()
-            await self.send({"type": "error", "id": cid, "error": scrub(str(e) or type(e).__name__, secret)})
+            await self.send({"type": "error", "id": cid, "error": scrub(str(e) or type(e).__name__)})
             return
         await self.send({"id": cid, **out})
 
@@ -284,30 +276,24 @@ class Worker:
             self.inboxes[cid] = inbox
             try:
                 async with self.chat_sem:
-                    return {"type": "result", "result": await self.calls.chat(msg, config, self.gate.proxy, emit, inbox)}
+                    return {"type": "result", "result": await self.calls.chat(msg, config, emit, inbox)}
             finally:
                 inbox.close()
                 self.inboxes.pop(cid, None)
         async with self.sem:
-            proxy = self.gate.proxy
             if kind == "review":
-                decision, meta = await self.calls.review(msg.get("request") or {}, config, proxy)
+                decision, meta = await self.calls.review(msg.get("request") or {}, config)
                 return {"type": "decision", "decision": decision, "meta": meta}
             if kind == "reflect":
-                return {"type": "result", "result": await self.calls.reflect(msg.get("request") or {}, config, proxy)}
-            return {"type": "result", "result": await self.calls.test(config, proxy)}
+                return {"type": "result", "result": await self.calls.reflect(msg.get("request") or {}, config)}
+            return {"type": "result", "result": await self.calls.test(config)}
 
 
-def prepare_environment(proxy: str) -> None:
-    """Process-wide: drop inherited credentials, route everything through the proxy, writable HOME."""
-    for k in llm.STRIPPED_ENV:
+def prepare_environment() -> None:
+    """Process-wide: no model credential or proxy in this process (agentd holds them), writable HOME."""
+    for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"):
         if os.environ.pop(k, None) is not None:
-            log.warning("ignoring %s from the environment (credentials come from ctg only)", k)
-    if proxy:
-        os.environ.update(llm.proxy_env(proxy))
-    else:
-        for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy"):
-            os.environ.pop(k, None)
+            log.warning("ignoring %s from the environment (the credential is agentd's)", k)
     home = os.environ.get("HOME", "")
     if home:
         try:
@@ -321,12 +307,11 @@ def prepare_environment(proxy: str) -> None:
 async def amain() -> None:
     run_dir = os.environ.get("CTG_RUN_DIR") or os.path.join("data", "run")
     sock = os.environ.get("CTG_AI_SOCKET") or os.path.join(run_dir, "ai.sock")
-    proxy = os.environ.get("CTG_AI_PROXY", "").strip()
-    prepare_environment(proxy)
-    gate = ProxyGate(proxy)
+    prepare_environment()
+    gate = AgentdGate()
     worker = Worker(sock, gate)
-    log.info("ctg-ai worker %s (sdk %s, cli %s), socket %s, proxy %s", PROTOCOL, worker.sdk or "?", worker.cli or "?", sock,
-             "configured" if proxy else "MISSING")
+    log.info("ctg-ai worker %s (sdk %s), socket %s, agentd %s, tools on %s", PROTOCOL, worker.sdk or "?", sock, agentd.AGENTD_URL,
+             mcp_http.LISTEN)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for s in (signal.SIGINT, signal.SIGTERM):
@@ -334,7 +319,7 @@ async def amain() -> None:
             loop.add_signal_handler(s, stop.set)
         except NotImplementedError:
             pass
-    tasks = [asyncio.ensure_future(gate.run()), asyncio.ensure_future(worker.run_forever())]
+    tasks = [asyncio.ensure_future(gate.run()), asyncio.ensure_future(worker.run_forever()), asyncio.ensure_future(mcp_http.serve())]
     await stop.wait()
     for t in tasks:
         t.cancel()

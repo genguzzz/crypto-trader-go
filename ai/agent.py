@@ -27,7 +27,6 @@ import llm
 
 TZ8 = timezone(timedelta(hours=8))
 
-AGENT_DIR = Path(__file__).resolve().parent / "agent"  # cwd: holds .claude/skills
 CHAT_PROMPT = "chat_v2"
 CHAT_MAX_TURNS = 60
 CHAT_MODELS = ("claude-sonnet-5", "claude-opus-5-5")  # chosen per turn in the app
@@ -44,7 +43,6 @@ CTG_DIRECT = ("get_instrument", "get_universe", "search_instruments", "get_order
 SHELL_MODEL_LIMIT = 8000  # characters of shell output the model sees; the rest stays in files
 CTG_HIDDEN = ("get_candles", "get_series", "get_liquidation_map", "compare_with_majors", "get_rule_track_record", "get_usage",
               "get_trades")
-MCP_OUTPUT_TOKENS = "6000"  # hard cap per data-tool result (Claude Code truncates beyond it)
 
 Emit = Callable[[dict], Awaitable[None]]
 
@@ -231,8 +229,8 @@ async def sandbox_exec(chat: str, cmd: str, timeout: int, key: str) -> dict:
         w.close()
 
 
-def sandbox_server(chat: str, key: str):
-    from claude_agent_sdk import create_sdk_mcp_server, tool
+def sandbox_tools(chat: str, key: str) -> list:
+    from claude_agent_sdk import tool
 
     @tool("shell", "Run a bash command in the isolated analysis sandbox (Python 3 + numpy/pandas, curl, jq, the `ca` "
           "crypto-analyzer CLI). The working directory persists for this conversation. No access to ctg's host. "
@@ -256,14 +254,14 @@ def sandbox_server(chat: str, key: str):
             text = (text[:SHELL_MODEL_LIMIT] + f"\n…[输出 {len(text)} 字，已截断。把数据写进文件，用 Python 只打印需要的结果]")
         return {"content": [{"type": "text", "text": text}], "is_error": res.get("exit") not in (0, None)}
 
-    return create_sdk_mcp_server(name="sandbox", version="1.0.0", tools=[shell])
+    return [shell]
 
 
-def sessions_server(base: str, current: str, token: str):
+def sessions_tools(base: str, current: str, token: str) -> list:
     """The owner's other AI conversations: a list and one conversation's messages (questions and answers,
     not the tool steps). Read from ctg's own API on loopback with the per-process sessions token
     (header X-CTG-Agent; /api/v1 needs the owner key otherwise); the current chat is marked, not hidden."""
-    from claude_agent_sdk import create_sdk_mcp_server, tool
+    from claude_agent_sdk import tool
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback: never through the LLM proxy
 
@@ -326,17 +324,17 @@ def sessions_server(base: str, current: str, token: str):
             out.append(f"[{when(m['ts'])}] {who}：{body}")
         return {"content": [{"type": "text", "text": "\n\n".join(out)[:cap + 400]}]}
 
-    return create_sdk_mcp_server(name="sessions", version="1.0.0", tools=[list_chats, read_chat])
+    return [list_chats, read_chat]
 
 
 MEMORY_KINDS = ["profile", "fact", "position", "event", "plan"]
 
 
-def memory_server(emit: Emit, base: str = "", token: str = ""):
+def memory_tools(emit: Emit, base: str = "", token: str = "") -> list:
     """The owner's memory, two layers (Go: internal/aigate/notes.go). profile = standing preferences, sent with
     every turn; fact / position / event / plan = archival, the most relevant ones arrive with each turn and
     memory_search finds more (ctg's API on loopback with the sessions token). Writes go back to Go as events."""
-    from claude_agent_sdk import create_sdk_mcp_server, tool
+    from claude_agent_sdk import tool
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # loopback: never through the LLM proxy
 
@@ -389,7 +387,7 @@ def memory_server(emit: Emit, base: str = "", token: str = ""):
         await emit({"type": "memory_forget", "id": int(args.get("id") or 0)})
         return {"content": [{"type": "text", "text": f"已删除 #{int(args.get('id') or 0)}"}]}
 
-    return create_sdk_mcp_server(name="memory", version="1.0.0", tools=[memory_save, memory_search, memory_forget])
+    return [memory_save, memory_search, memory_forget]
 
 
 def notes_block(notes: Any) -> str:
@@ -414,56 +412,52 @@ def turn_context(notes: Any) -> str:
     return f"<turn_context>\nNow: {now}{notes_block(notes)}</turn_context>\n\n"
 
 
-def build_chat_options(config: dict, proxy: str, chat: str, session: str, emit: Emit | None = None):
-    from claude_agent_sdk import ClaudeAgentOptions
+def build_chat_options(config: dict, chat: str, session: str, emit: Emit | None = None) -> tuple[dict, str]:
+    """agentd query options for one chat turn and the token of its tool endpoint (mcp_http; close it after the turn).
+    Our own tools (sandbox shell, memory, past chats) are served by this worker on loopback; ctg's data tools by
+    ctg itself (its MCP endpoint, in-memory key from Go)."""
+    import mcp_http
 
     agent = config.get("agent") or {}
-    env = llm.build_env(config.get("credential"), proxy)
     prompt, _ = llm.load_prompt(CHAT_PROMPT)
-    mcp: dict[str, Any] = {"sandbox": sandbox_server(chat, agent.get("sandboxToken", ""))}
+    groups: dict[str, list] = {"sandbox": sandbox_tools(chat, agent.get("sandboxToken", ""))}
     web = [] if config.get("noWeb") else ["WebSearch", "WebFetch"]
     allowed = ["mcp__sandbox__shell", *web, "Skill"]
     # ctg's own API on the same loopback host as the MCP endpoint (other conversations, memory search)
     base = agent["mcpUrl"].split("/mcp")[0] if agent.get("mcpUrl") else ""
     if emit is not None:
-        mcp["memory"] = memory_server(emit, base, agent.get("sessionsToken", ""))
+        groups["memory"] = memory_tools(emit, base, agent.get("sessionsToken", ""))
         allowed += ["mcp__memory__memory_save", "mcp__memory__memory_search", "mcp__memory__memory_forget"]
-    ctg_tools: list[str] = []
     if agent.get("mcpUrl"):
-        mcp["sessions"] = sessions_server(base, chat, agent.get("sessionsToken", ""))
+        groups["sessions"] = sessions_tools(base, chat, agent.get("sessionsToken", ""))
         allowed += ["mcp__sessions__list_chats", "mcp__sessions__read_chat"]
+    token, servers = mcp_http.open_turn(groups)
     if agent.get("mcpUrl") and agent.get("mcpToken"):
         # X-Ctg-Chat links a propose_trade call to this conversation (honoured for the owner key only)
-        mcp["ctg"] = {"type": "http", "url": agent["mcpUrl"], "headers": {"Authorization": "Bearer " + agent["mcpToken"], "X-Ctg-Chat": chat}}
-        ctg_tools = [f"mcp__ctg__{t}" for t in CTG_DIRECT]
-        allowed += ctg_tools
-    env["MAX_MCP_OUTPUT_TOKENS"] = MCP_OUTPUT_TOKENS
-    kw: dict[str, Any] = dict(
-        system_prompt=prompt,
-        model=config.get("model") or llm.DEFAULT_MODEL,
-        tools=[*web, "Skill"],  # one agent argues both sides itself: no subagents
-        allowed_tools=allowed,
-        disallowed_tools=[f"mcp__ctg__{t}" for t in CTG_HIDDEN],  # not even listed to the model
-        mcp_servers=mcp,
-        strict_mcp_config=True,
-        setting_sources=["project"],  # skills from agent/.claude/skills (no CLAUDE.md there)
-        skills=["perp-analysis", "ctg-platform"],
-        permission_mode="dontAsk",
-        max_turns=CHAT_MAX_TURNS,
-        env=env,
-        cwd=str(AGENT_DIR),
-        include_partial_messages=True,
+        servers["ctg"] = {"type": "http", "url": agent["mcpUrl"], "headers": {"Authorization": "Bearer " + agent["mcpToken"], "X-Ctg-Chat": chat}}
+        allowed += [f"mcp__ctg__{t}" for t in CTG_DIRECT]
+    o: dict[str, Any] = {
+        "label": "ctg",
+        "systemPrompt": prompt,
+        "model": config.get("model") or llm.DEFAULT_MODEL,
+        "tools": [*web, "Skill"],  # one agent argues both sides itself: no subagents
+        "allowedTools": allowed,
+        "disallowedTools": [f"mcp__ctg__{t}" for t in CTG_HIDDEN],  # not even listed to the model
+        "mcpServers": servers,
+        "skills": ["perp-analysis", "ctg-platform"],  # from agentd's projectDir for ctg (this repo's ai/agent)
+        "maxTurns": CHAT_MAX_TURNS,
+        "includePartialMessages": True,
         # newer models omit thinking text by default (signature only): ask for the summary so the owner
         # sees the reasoning stream instead of a long silent wait before the first tool call or answer
-        thinking={"type": "adaptive", "display": "summarized"},
-    )
+        "thinking": {"type": "adaptive", "display": "summarized"},
+    }
     if session:
-        kw["resume"] = session
+        o["resume"] = session
     if config.get("effort") == "off":
-        kw["thinking"] = {"type": "disabled"}
+        o["thinking"] = {"type": "disabled"}
     elif config.get("effort"):
-        kw["effort"] = config["effort"]
-    return ClaudeAgentOptions(**kw)
+        o["effort"] = config["effort"]
+    return o, token
 
 
 class Inbox:
@@ -489,26 +483,14 @@ class Inbox:
         return await self._q.get()
 
 
-def user_message(text: str) -> dict:
-    return {"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None, "session_id": ""}
-
-
-async def prompt_stream(first: str, inbox: Inbox):
-    """The turn's input: the question, then every steer until the inbox closes. The SDK writes each to
-    the CLI as it comes and keeps the run open until every one written has its result."""
-    yield user_message(first)
-    while True:
-        text = await inbox.get()
-        if text is None:
-            return
-        yield user_message(text)
-
-
-async def chat(msg: dict, config: dict, proxy: str, emit: Emit, inbox: Inbox | None = None) -> dict:
+async def chat(msg: dict, config: dict, emit: Emit, inbox: Inbox | None = None) -> dict:
     """Run one user turn; streams events through emit and returns the final result. Messages put into
     inbox while it runs are injected into the session and answered in the same call."""
-    from claude_agent_sdk import AssistantMessage, ResultMessage, ToolResultBlock, ToolUseBlock, UserMessage, query
+    from claude_agent_sdk import AssistantMessage, ResultMessage, ToolResultBlock, ToolUseBlock, UserMessage
     from claude_agent_sdk.types import StreamEvent
+
+    import agentd
+    import mcp_http
 
     chat_id = str(msg.get("chatId") or "")
     text = str(msg.get("message") or "")
@@ -524,7 +506,7 @@ async def chat(msg: dict, config: dict, proxy: str, emit: Emit, inbox: Inbox | N
         config = {**config, "effort": msg["turnEffort"]}
     if msg.get("webSearch") is False:
         config = {**config, "noWeb": True}
-    options = build_chat_options(config, proxy, chat_id, str(msg.get("sessionId") or ""), emit)
+    options, tools_token = build_chat_options(config, chat_id, str(msg.get("sessionId") or ""), emit)
     inbox = inbox or Inbox()
 
     # ordered: {"t":"text","v"} | {"t":"think","v","ms"} | {"t":"tool","id","name","label","input","ok","sub"}
@@ -545,7 +527,7 @@ async def chat(msg: dict, config: dict, proxy: str, emit: Emit, inbox: Inbox | N
 
     session = ""
     try:
-        async for m in query(prompt=prompt_stream(prompt, inbox), options=options):
+        async for m in agentd.query(prompt, options, inbox):
             # the session id as soon as it is known: a turn that is stopped or fails still has its context
             # in the session's transcript, and Go keeps the id so the next question resumes it
             sid = getattr(m, "session_id", "") or ""
@@ -633,6 +615,7 @@ async def chat(msg: dict, config: dict, proxy: str, emit: Emit, inbox: Inbox | N
             raise llm.CallError(f"{type(e).__name__}: {e}", network=llm.looks_network(str(e))) from e
     finally:
         inbox.close()
+        mcp_http.close_turn(tools_token)
     if result is None:
         raise llm.CallError("no result from the model")
     if result.is_error or result.subtype != "success":

@@ -160,9 +160,6 @@ func sampleRequest() trade.ReviewRequest {
 
 func TestReviewRoundTrip(t *testing.T) {
 	e := newEnv(t, Options{})
-	if _, err := e.g.SetCredential(KindAPIKey, testKey); err != nil {
-		t.Fatal(err)
-	}
 	var mu sync.Mutex
 	var got []Proposal
 	e.g.SetOnProposal(func(p Proposal) { mu.Lock(); got = append(got, p); mu.Unlock() })
@@ -255,10 +252,10 @@ func TestReviewRoundTrip(t *testing.T) {
 func TestReviewUnavailable(t *testing.T) {
 	e := newEnv(t, Options{})
 	e.run(t)
-	e.dial(t, true)
+	e.dial(t, false)
 	time.Sleep(50 * time.Millisecond)
 	if e.g.Available() {
-		t.Fatal("available without a credential")
+		t.Fatal("available while the worker is not ready (agentd down)")
 	}
 	if _, err := e.g.Review(context.Background(), sampleRequest()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err %v", err)
@@ -267,7 +264,6 @@ func TestReviewUnavailable(t *testing.T) {
 
 func TestReviewTimeout(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.run(t)
 	w := e.dial(t, true)
 	waitFor(t, "available", e.g.Available)
@@ -297,7 +293,6 @@ func TestReviewTimeout(t *testing.T) {
 
 func TestWorkerReconnect(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindOAuthToken, "sk-ant-oat01-TOKENTOKENTOKENTOKEN")
 	e.run(t)
 	w1 := e.dial(t, true)
 	waitFor(t, "available", e.g.Available)
@@ -331,7 +326,6 @@ func TestWorkerReconnect(t *testing.T) {
 
 func TestWorkerReadiness(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.run(t)
 	w := e.dial(t, false)
 	time.Sleep(50 * time.Millisecond)
@@ -353,7 +347,6 @@ func TestWorkerReadiness(t *testing.T) {
 
 func TestHeartbeatDropsSilentWorker(t *testing.T) {
 	e := newEnv(t, Options{Heartbeat: 30 * time.Millisecond})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.run(t)
 	w := e.dial(t, true)
 	if m := w.recv(); m["type"] != "ping" {
@@ -362,119 +355,54 @@ func TestHeartbeatDropsSilentWorker(t *testing.T) {
 	waitFor(t, "silent worker dropped", func() bool { return !e.g.Status().WorkerOnline })
 }
 
-func TestCredentialMasking(t *testing.T) {
-	t.Run("encrypted", func(t *testing.T) {
-		e := newEnv(t, Options{SecretKey: "owner-secret"})
-		st, err := e.g.SetCredential(KindAPIKey, "  "+testKey+" ")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.Masked != "••••WXYZ" || st.Kind != KindAPIKey || st.Storage != "encrypted" || st.StorageNote != "" {
-			t.Fatalf("status %+v", st)
-		}
-		raw, _ := e.st.Setting(credSetting)
-		if strings.Contains(raw, testKey) || strings.Contains(raw, "WXYZ") {
-			t.Fatal("credential stored in clear despite CTG_SECRET_KEY")
-		}
-		// reload with the right key
-		g2, err := New(e.st, Options{SocketPath: e.sock, SecretKey: "owner-secret", Logf: e.logs.logf})
-		if err != nil || !g2.Status().Configured || g2.cred.Value != testKey {
-			t.Fatalf("reload: %v %+v", err, g2.Status())
-		}
-		// and with a wrong or missing key
-		g3, _ := New(e.st, Options{SocketPath: e.sock, SecretKey: "other", Logf: e.logs.logf})
-		if s := g3.Status(); s.Configured || !strings.Contains(s.CredentialError, "decrypted") {
-			t.Fatalf("wrong key status %+v", s)
-		}
-		os.Unsetenv("CTG_SECRET_KEY")
-		g4, _ := New(e.st, Options{SocketPath: e.sock, Logf: e.logs.logf})
-		if s := g4.Status(); s.Configured || !strings.Contains(s.CredentialError, "CTG_SECRET_KEY") {
-			t.Fatalf("missing key status %+v", s)
-		}
-		// HTTP never shows it
-		mux := http.NewServeMux()
-		e.g.Register(mux)
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/ai/status", nil))
-		if rec.Code != 200 || strings.Contains(rec.Body.String(), testKey) || !strings.Contains(rec.Body.String(), "WXYZ") {
-			t.Fatalf("status body %s", rec.Body)
-		}
-		if strings.Contains(e.logs.String(), testKey) {
-			t.Fatal("credential logged")
-		}
-		st, _ = e.g.DeleteCredential()
-		if st.Configured {
-			t.Fatal("still configured after delete")
-		}
-		if _, ok := e.st.Setting(credSetting); ok {
-			t.Fatal("setting not removed")
-		}
-	})
-	t.Run("plain", func(t *testing.T) {
-		os.Unsetenv("CTG_SECRET_KEY")
-		e := newEnv(t, Options{})
-		st, _ := e.g.SetCredential(KindOAuthToken, "sk-ant-oat01-abcdefghijklmnopqrstu")
-		if st.Storage != "plain" || st.StorageNote == "" || st.Masked != "••••rstu" {
-			t.Fatalf("status %+v", st)
-		}
-	})
-	t.Run("validation", func(t *testing.T) {
-		e := newEnv(t, Options{})
-		for _, c := range []struct{ kind, value string }{
-			{"password", testKey}, {KindAPIKey, "short"}, {KindAPIKey, "sk-ant-oat01-abcdefghijklmnopqrstu"},
-			{KindOAuthToken, testKey}, {KindAPIKey, "has space in the middle of it ok"},
-		} {
-			if _, err := e.g.SetCredential(c.kind, c.value); err == nil {
-				t.Errorf("accepted %s %q", c.kind, c.value)
-			} else if strings.Contains(err.Error(), c.value) {
-				t.Errorf("error echoes the value: %v", err)
-			}
-		}
-	})
-	t.Run("worker error scrubbed", func(t *testing.T) {
-		e := newEnv(t, Options{})
-		e.g.SetCredential(KindAPIKey, testKey)
-		e.run(t)
-		w := e.dial(t, true)
-		waitFor(t, "available", e.g.Available)
-		go func() {
-			m := w.recv()
-			w.send(map[string]any{"type": "error", "id": m["id"], "error": "401 invalid x-api-key " + testKey})
-		}()
-		_, err := e.g.Review(context.Background(), sampleRequest())
-		if err == nil || strings.Contains(err.Error(), testKey) {
-			t.Fatalf("err %v", err)
-		}
-		list, _ := e.g.Decisions(DecisionQuery{})
-		if len(list) != 1 || strings.Contains(list[0].Error, testKey) || !strings.Contains(list[0].Error, "***") {
-			t.Fatalf("audit error %+v", list)
-		}
-		if strings.Contains(e.g.Status().LastError, testKey) {
-			t.Fatal("lastError leaks the credential")
-		}
-	})
-	t.Run("config pushed on change", func(t *testing.T) {
-		e := newEnv(t, Options{})
-		e.run(t)
-		w := e.dial(t, true)
-		e.g.SetCredential(KindAPIKey, testKey)
+// The credential is agentd's: ctg refuses to set one, removes an old stored one, never sends one to the worker,
+// shows what the worker reports agentd holds, and scrubs keys out of worker errors.
+func TestCredentialManaged(t *testing.T) {
+	e := newEnv(t, Options{})
+	if err := e.st.PutSetting(credSetting, `{"kind":"api_key","value":"x"}`); err != nil {
+		t.Fatal(err)
+	}
+	g2, err := New(e.st, Options{SocketPath: e.sock + "2", Logf: e.logs.logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.st.Setting(credSetting); ok {
+		t.Fatal("old stored credential not removed")
+	}
+	if _, err := g2.SetCredential("api_key", testKey); !errors.Is(err, ErrCredentialManaged) {
+		t.Fatalf("set: %v", err)
+	}
+	if _, err := g2.DeleteCredential(); !errors.Is(err, ErrCredentialManaged) {
+		t.Fatalf("delete: %v", err)
+	}
+
+	e.run(t)
+	w := e.dial(t, true)
+	w.send(map[string]any{"type": "status", "ready": true, "proxyOk": true, "credential": "订阅 …7gAA"})
+	waitFor(t, "agentd credential shown", func() bool { return e.g.Status().Masked == "订阅 …7gAA" })
+	if st := e.g.Status(); !st.Configured || st.Kind != "agentd" || st.Storage != "agentd" {
+		t.Fatalf("status %+v", st)
+	}
+	e.g.SetModel("claude-haiku-4-5")
+	if m := w.recv(); m["type"] != "config" || m["credential"] != nil || m["model"] != "claude-haiku-4-5" {
+		t.Fatalf("config %v", m)
+	}
+	if _, err := e.g.SetModel("bad model!"); err == nil {
+		t.Fatal("invalid model accepted")
+	}
+
+	go func() {
 		m := w.recv()
-		cred, _ := m["credential"].(map[string]any)
-		if m["type"] != "config" || cred["value"] != testKey || cred["kind"] != KindAPIKey || m["model"] != DefaultModel {
-			t.Fatalf("config %v", m)
-		}
-		e.g.SetModel("claude-haiku-4-5")
-		if m := w.recv(); m["model"] != "claude-haiku-4-5" {
-			t.Fatalf("model config %v", m)
-		}
-		e.g.DeleteCredential()
-		if m := w.recv(); m["credential"] != nil {
-			t.Fatalf("credential not cleared: %v", m)
-		}
-		if _, err := e.g.SetModel("bad model!"); err == nil {
-			t.Fatal("invalid model accepted")
-		}
-	})
+		w.send(map[string]any{"type": "error", "id": m["id"], "error": "401 invalid x-api-key " + testKey})
+	}()
+	_, err = e.g.Review(context.Background(), sampleRequest())
+	if err == nil || strings.Contains(err.Error(), testKey) {
+		t.Fatalf("err %v", err)
+	}
+	list, _ := e.g.Decisions(DecisionQuery{})
+	if len(list) != 1 || strings.Contains(list[0].Error, testKey) || !strings.Contains(list[0].Error, "***") {
+		t.Fatalf("audit error %+v", list)
+	}
 }
 
 func reviewWith(t *testing.T, e *env, w *fakeWorker, req trade.ReviewRequest, decision map[string]any) trade.Decision {
@@ -492,7 +420,6 @@ func reviewWith(t *testing.T, e *env, w *fakeWorker, req trade.ReviewRequest, de
 
 func TestProposalsFlow(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.run(t)
 	w := e.dial(t, true)
 	waitFor(t, "available", e.g.Available)
@@ -568,7 +495,6 @@ func TestProposalsFlow(t *testing.T) {
 
 func TestReflectAndMemory(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.run(t)
 	w := e.dial(t, true)
 	waitFor(t, "available", e.g.Available)
@@ -646,7 +572,6 @@ func TestTestCall(t *testing.T) {
 	if r := e.g.Test(context.Background()); r.OK || r.Error != "尚未配置 AI 凭证" {
 		t.Fatalf("%+v", r)
 	}
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.run(t)
 	w := e.dial(t, true)
 	waitFor(t, "available", e.g.Available)
@@ -671,7 +596,6 @@ func TestTestCall(t *testing.T) {
 
 func TestHTTPDecisionsFilter(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.run(t)
 	w := e.dial(t, true)
 	waitFor(t, "available", e.g.Available)

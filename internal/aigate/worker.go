@@ -45,6 +45,7 @@ type inbound struct {
 	Ready      *bool           `json:"ready,omitempty"`
 	ProxyOK    *bool           `json:"proxyOk,omitempty"`
 	ProxyError string          `json:"proxyError,omitempty"`
+	Credential string          `json:"credential,omitempty"` // agentd's credential, e.g. "订阅 …7gAA" (never the value)
 	Error      string          `json:"error,omitempty"`
 	Decision   json.RawMessage `json:"decision,omitempty"`
 	Meta       json.RawMessage `json:"meta,omitempty"`
@@ -60,6 +61,7 @@ type WorkerInfo struct {
 	Ready       bool   `json:"ready"`
 	ProxyOK     bool   `json:"proxyOk"`
 	ProxyError  string `json:"proxyError,omitempty"`
+	Credential  string `json:"credential,omitempty"` // what agentd holds (kind, last 4)
 	ConnectedAt int64  `json:"connectedAt"`
 }
 
@@ -248,6 +250,9 @@ func applyStatus(info *WorkerInfo, m inbound) {
 		info.ProxyOK = *m.ProxyOK
 	}
 	info.ProxyError = m.ProxyError
+	if m.Credential != "" {
+		info.Credential = m.Credential
+	}
 }
 
 func (g *Gate) drop(w *workerConn) {
@@ -361,10 +366,7 @@ func (g *Gate) pushConfig() {
 	}
 }
 
+// configMsgLocked: the model and the agent's tool endpoints. No credential: agentd holds it.
 func (g *Gate) configMsgLocked() map[string]any {
-	var cred any
-	if g.cred.configured() {
-		cred = map[string]string{"kind": g.cred.Kind, "value": g.cred.Value}
-	}
-	return map[string]any{"type": "config", "credential": cred, "model": g.model, "agent": g.agent}
+	return map[string]any{"type": "config", "model": g.model, "agent": g.agent}
 }

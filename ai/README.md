@@ -37,37 +37,18 @@ The app's AI orb (tap: chat panel; hold: talk) drives a multi-turn agent (`agent
 - **Context size**: every chat result carries `usage.context` (the tokens the model read in its newest call: what the session now holds) and `usage.compactions` (how often the CLI summarised the session in this turn). Go keeps the size per chat; the desk resets its session on it.
 - **Sandbox** (`sandbox/`, container `ctg-sandbox`): bash + Python (numpy, pandas) + the owner's crypto-analyzer CLI as `ca`. Own bridge network (internet, not the host's loopback services), read-only root, tmpfs `/work/<chat>` per conversation, 512 MB / 1 CPU / 128 pids, uid 65532. It holds no credentials: the worker sends a rate-limited, read-only, in-memory ctg data key with each command. Protocol: one JSON line per connection on `data/sbx/sbx.sock`.
 
-## Credentials
+## Model runtime: agentd
 
-Two kinds, set in the web UI (AI settings) or with `PUT /api/v1/ai/credential` (owner key required):
+The model runs in **agentd**, the host's shared Claude Agent SDK runtime (repo `agentd`, `/opt/agentd` on the server; also used by 影库 and 书库). agentd holds the one credential (the owner's subscription token from `claude setup-token`), sends every model request through the residential proxy (`127.0.0.1:10809`; no direct path) and queues turns across apps. ctg neither stores nor sends a credential: `PUT/DELETE /api/v1/ai/credential` answer that agentd manages it, and a credential stored by an older version is deleted at start.
 
-| kind | value | passed to the CLI as |
-|---|---|---|
-| `api_key` | an Anthropic API key from the Console | `ANTHROPIC_API_KEY` |
-| `oauth_token` | a long-lived token the owner generated **on their own machine** with `claude setup-token` | `CLAUDE_CODE_OAUTH_TOKEN` |
+- `agentd.py` — the client: POSTs the query options to `http://127.0.0.1:8795/v1/query` with ctg's tenant token (`AGENTD_TOKEN`, from `/opt/ctg/data/agentd.env`, mode 600) and parses each NDJSON line with the SDK's own parser, so `llm.py` / `agent.py` see the usual `AssistantMessage` / `StreamEvent` / `ResultMessage`. Steers go to `/v1/turns/{id}/input` until the turn's first result.
+- `mcp_http.py` — our own chat tools (sandbox `shell`, memory, past chats) for agentd's CLI: an MCP endpoint per turn on `127.0.0.1:8687` (`/mcp/<token>/<group>`), retired when the turn ends. ctg's data tools stay on ctg's own MCP endpoint.
+- Skills (`perp-analysis`, `ctg-platform`) load from agentd's `projectDir` for ctg, `/opt/ctg/ai/agent` (this directory, synced by `deploy/deploy.sh`). Chat transcripts live in agentd (`/opt/agentd/data/tenants/ctg`).
+- Readiness: the worker checks agentd's `/v1/health` (credential set) at start, every 60 s (10 s while failing) and after a connection-like error; it reports `ready` / `proxyOk` / `proxyError` (now: agentd usable) and `credential` ("订阅 …7gAA") to Go, and refuses calls while agentd is not usable.
 
-There is no claude.ai login flow in ctg, by design: the Agent SDK terms do not allow third-party products to offer claude.ai login. The owner pastes a token they created themselves.
+Rotating the token: `claude setup-token` on the owner's machine, then `PUT /admin/credential` on agentd (admin token in `/opt/agentd/config.json`) — every app uses it at once; `POST /api/v1/ai/test` checks ctg's path.
 
-Storage: the credential is kept in the `settings` table, encrypted with AES-256-GCM when `CTG_SECRET_KEY` is set in ctg's environment (otherwise stored in clear, and `GET /api/v1/ai/status` says so). The API only ever returns a masked form (`••••` + last 4 characters); it is never logged, and errors coming back from the worker are scrubbed of it. The worker receives it in a `config` message, keeps it in memory and sets it in the CLI's environment per call; credentials in the worker's own environment are ignored.
-
-Costs: every call's `total_cost_usd` (an estimate from the SDK; under an OAuth token it is notional) is recorded; `GET /api/v1/ai/status` shows today's total (UTC+8).
-
-### Rotating the token or key
-
-1. Create the new credential (Console → API keys, or run `claude setup-token` again).
-2. Paste it in the AI settings page (or `PUT /api/v1/ai/credential {"kind":"oauth_token","value":"…"}`). ctg pushes it to the worker immediately; calls already running finish with the old one.
-3. Press *Test* (`POST /api/v1/ai/test`) to make a minimal call.
-4. Revoke the old credential where it was issued. `DELETE /api/v1/ai/credential` removes it from ctg entirely.
-
-If `CTG_SECRET_KEY` changes, the stored credential can no longer be decrypted; the status shows that and you paste it again.
-
-## Network: proxy only
-
-All Anthropic traffic must go through the proxy in **`CTG_AI_PROXY`** (`http://127.0.0.1:10809` in production: the host's llm-proxy with a residential exit — Anthropic must never see a datacenter IP; verify with `curl -x … https://ipinfo.io/json`). The worker:
-
-- refuses every call with `no proxy configured` when `CTG_AI_PROXY` is empty — there is no fallback to a direct connection;
-- sets `HTTPS_PROXY`/`HTTP_PROXY`/`https_proxy`/`http_proxy` (and `NO_PROXY=127.0.0.1,localhost`) process-wide and again in each call's CLI environment;
-- checks `GET https://api.anthropic.com/api/hello` through the proxy (expects HTTP 200, 10 s timeout) before declaring itself ready, every 60 s while healthy, every 10 s while failing and right after a call fails with a connection error. While failing it reports `ready:false` with the error, and `GET /api/v1/ai/status` shows `proxyOk` / `proxyError`.
+Costs: every call's `total_cost_usd` (notional under a subscription token) is recorded here as before; agentd also logs usage per app.
 
 ## Environment
 

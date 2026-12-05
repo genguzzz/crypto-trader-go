@@ -17,7 +17,7 @@ import agent  # noqa: E402
 import worker  # noqa: E402
 from test_worker import CONFIG, Harness, arun, gate  # noqa: E402
 
-CHAT_CONFIG = {"credential": {"kind": "api_key", "value": "sk-ant-api03-x"}, "model": "claude-sonnet-5", "agent": {}}
+CHAT_CONFIG = {"model": "claude-sonnet-5", "agent": {}}
 
 
 async def no_emit(ev):
@@ -37,8 +37,8 @@ class TurnContext(unittest.TestCase):
         self.assertIn("[1] 不碰 meme", ctx)
         self.assertIn("[2 plan] 等 SOL 回踩 140", ctx)
         self.assertTrue(ctx.endswith("</turn_context>\n\n"))
-        opts = agent.build_chat_options(CHAT_CONFIG, "http://127.0.0.1:9", "1", "")
-        self.assertNotIn("</profile>", opts.system_prompt)  # the prompt names the tags; no memory block in it
+        opts = agent.build_chat_options(CHAT_CONFIG, "1", "")[0]
+        self.assertNotIn("</profile>", opts["systemPrompt"])  # the prompt names the tags; no memory block in it
 
 class AgentSteer(unittest.TestCase):
     def setUp(self):
@@ -53,7 +53,7 @@ class AgentSteer(unittest.TestCase):
             fakesdk.ResultMessage(total_cost_usd=0.02, num_turns=2, usage={"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 5000, "server_tool_use": {"web_search_requests": 1}}),
         ]
         self.sdk.followups = [[fakesdk.text_delta("止盈止损已核对。"), fakesdk.ResultMessage(total_cost_usd=0.01, num_turns=1, usage={"input_tokens": 50, "output_tokens": 10})]]
-        out = asyncio.run(asyncio.wait_for(agent.chat({"chatId": 7, "message": "BTC 开多", "sessionId": "s1"}, CHAT_CONFIG, "http://p", no_emit, inbox), 5))
+        out = asyncio.run(asyncio.wait_for(agent.chat({"chatId": 7, "message": "BTC 开多", "sessionId": "s1"}, CHAT_CONFIG, no_emit, inbox), 5))
         self.assertEqual(accepted, [True])
         self.assertEqual(strip_context(self.sdk.calls[0]["inputs"]), ["BTC 开多", "✅ #3 已成交 · 开仓做多 BTC"])
         self.assertIn("先看看仓位", out["text"])
@@ -61,7 +61,7 @@ class AgentSteer(unittest.TestCase):
         self.assertAlmostEqual(out["cost"], 0.03)
         self.assertEqual(out["usage"], {"input": 150, "output": 30, "cacheWrite": 0, "cacheRead": 5000, "searches": 1, "context": 0, "compactions": 0})
         self.assertEqual(out["turns"], 3)
-        self.assertEqual(self.sdk.calls[0]["options"].kw["resume"], "s1")
+        self.assertEqual(self.sdk.calls[0]["options"]["resume"], "s1")
         self.assertFalse(inbox.put("too late"), "a steer after the call must be refused")
 
     def test_context_size_is_the_newest_model_call_and_compactions_are_counted(self):
@@ -74,7 +74,7 @@ class AgentSteer(unittest.TestCase):
             call(30, 20000, 4000), fakesdk.text_delta("结论。"),
             fakesdk.ResultMessage(usage={"input_tokens": 40, "output_tokens": 20, "cache_read_input_tokens": 170000}),
         ]
-        out = asyncio.run(asyncio.wait_for(agent.chat({"chatId": 7, "message": "hi"}, CHAT_CONFIG, "http://p", no_emit), 5))
+        out = asyncio.run(asyncio.wait_for(agent.chat({"chatId": 7, "message": "hi"}, CHAT_CONFIG, no_emit), 5))
         self.assertEqual(out["usage"]["context"], 24030)  # what the session carries now, not the turn's total
         self.assertEqual(out["usage"]["compactions"], 1)
         self.assertEqual(out["usage"]["cacheRead"], 170000)
@@ -83,7 +83,7 @@ class AgentSteer(unittest.TestCase):
         inbox = agent.Inbox()
         late = []
         self.sdk.messages = [fakesdk.text_delta("答完了"), fakesdk.ResultMessage(), lambda: late.append(inbox.put("⚡ 信号 #2 触发"))]
-        out = asyncio.run(asyncio.wait_for(agent.chat({"chatId": 7, "message": "hi"}, CHAT_CONFIG, "http://p", no_emit, inbox), 5))
+        out = asyncio.run(asyncio.wait_for(agent.chat({"chatId": 7, "message": "hi"}, CHAT_CONFIG, no_emit, inbox), 5))
         self.assertEqual(late, [False])  # Go keeps it queued and starts a new turn after this one
         self.assertEqual(strip_context(self.sdk.calls[0]["inputs"]), ["hi"])
         self.assertEqual(out["text"], "答完了")
@@ -104,7 +104,7 @@ class AgentSteer(unittest.TestCase):
 class SteerCalls:
     """llm stand-in whose chat waits for a steer and answers with it."""
 
-    async def chat(self, msg, config, proxy, emit, inbox):
+    async def chat(self, msg, config, emit, inbox):
         text = await asyncio.wait_for(inbox.get(), 5)
         inbox.close()
         return {"text": "收到：" + text, "sessionId": "s1", "cost": 0, "steps": []}
@@ -146,14 +146,14 @@ class TurnOptions(unittest.TestCase):
         fakesdk.install()
 
     def test_web_search_off_drops_the_web_tools(self):
-        on = agent.build_chat_options(CHAT_CONFIG, "http://127.0.0.1:9", "1", "")
-        off = agent.build_chat_options({**CHAT_CONFIG, "noWeb": True, "effort": "low"}, "http://127.0.0.1:9", "1", "")
-        self.assertIn("WebSearch", on.tools)
-        self.assertNotIn("WebSearch", off.tools)
-        self.assertNotIn("WebFetch", off.allowed_tools)
-        self.assertEqual(off.effort, "low")
+        on = agent.build_chat_options(CHAT_CONFIG, "1", "")[0]
+        off = agent.build_chat_options({**CHAT_CONFIG, "noWeb": True, "effort": "low"}, "1", "")[0]
+        self.assertIn("WebSearch", on["tools"])
+        self.assertNotIn("WebSearch", off["tools"])
+        self.assertNotIn("WebFetch", off["allowedTools"])
+        self.assertEqual(off["effort"], "low")
 
     def test_effort_off_disables_thinking(self):
-        o = agent.build_chat_options({**CHAT_CONFIG, "effort": "off"}, "http://127.0.0.1:9", "1", "")
-        self.assertEqual(o.thinking, {"type": "disabled"})
-        self.assertFalse(hasattr(o, "effort"))
+        o = agent.build_chat_options({**CHAT_CONFIG, "effort": "off"}, "1", "")[0]
+        self.assertEqual(o["thinking"], {"type": "disabled"})
+        self.assertNotIn("effort", o)

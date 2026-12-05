@@ -64,7 +64,6 @@ type Options struct {
 	SocketPath     string        // default $CTG_RUN_DIR/ai.sock (CTG_RUN_DIR default data/run)
 	SocketMode     os.FileMode   // default 0660 (ctg and the worker share uid/gid 65532)
 	Model          string        // default model when the owner has not chosen one (DefaultModel)
-	SecretKey      string        // at-rest key for the credential; default env CTG_SECRET_KEY
 	ReviewTimeout  time.Duration // used when Review's ctx has no deadline (default 90 s)
 	TestTimeout    time.Duration // default 90 s
 	ReflectTimeout time.Duration // default 5 min
@@ -79,12 +78,8 @@ type Gate struct {
 	st     *store.Store
 	opts   Options
 	sock   string
-	sealer *sealer
 
 	mu         sync.Mutex
-	cred       credential
-	credStored stored
-	credProb   string
 	model      string
 	w          *workerConn
 	lastCallAt int64
@@ -117,9 +112,6 @@ func New(st *store.Store, opts Options) (*Gate, error) {
 	}
 	if opts.Model == "" {
 		opts.Model = DefaultModel
-	}
-	if opts.SecretKey == "" {
-		opts.SecretKey = os.Getenv("CTG_SECRET_KEY")
 	}
 	if opts.ReviewTimeout <= 0 {
 		opts.ReviewTimeout = 90 * time.Second
@@ -167,12 +159,12 @@ func New(st *store.Store, opts Options) (*Gate, error) {
 			return nil, fmt.Errorf("aigate schema: %w", err)
 		}
 	}
-	g := &Gate{st: st, opts: opts, sock: SocketPath(opts), sealer: newSealer(opts.SecretKey), model: opts.Model}
-	g.opts.SecretKey = "" // only the derived cipher is kept
+	g := &Gate{st: st, opts: opts, sock: SocketPath(opts), model: opts.Model}
+	// The model credential lives in agentd (the host's shared Claude runtime, docs/trading-design.md §4): a
+	// credential stored here by an older version is not used and is removed.
 	if raw, ok := st.Setting(credSetting); ok && raw != "" {
-		g.cred, g.credStored, g.credProb = decodeCredential(raw, g.sealer)
-		if g.credProb != "" {
-			g.logf("aigate: %s", g.credProb)
+		if _, err := st.DB.Exec(`DELETE FROM settings WHERE key=?`, credSetting); err == nil {
+			g.logf("aigate: removed the stored credential (agentd holds it now)")
 		}
 	}
 	if m, ok := st.Setting(modelSetting); ok && m != "" {
@@ -204,50 +196,16 @@ func (g *Gate) SetApplyParams(fn func(instanceID int64, params map[string]float6
 func (g *Gate) Available() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.w != nil && g.w.info.Ready && g.cred.configured()
+	return g.w != nil && g.w.info.Ready
 }
 
 // ---------- credential & model ----------
 
-// SetCredential validates and stores the credential and pushes it to the worker.
-func (g *Gate) SetCredential(kind, value string) (Status, error) {
-	c, err := validateCredential(kind, value)
-	if err != nil {
-		return Status{}, err
-	}
-	now := g.now().UnixMilli()
-	raw, err := encodeCredential(c, g.sealer, now)
-	if err != nil {
-		return Status{}, errors.New("cannot store credential")
-	}
-	if err := g.st.PutSetting(credSetting, raw); err != nil {
-		return Status{}, fmt.Errorf("store: %w", err)
-	}
-	g.mu.Lock()
-	g.cred, g.credProb = c, ""
-	g.credStored = stored{Kind: c.Kind, UpdatedAt: now, Enc: "plain"}
-	if g.sealer != nil {
-		g.credStored.Enc = "aes-gcm"
-	}
-	g.lastError = ""
-	g.mu.Unlock()
-	g.logf("aigate: credential updated (kind %s)", c.Kind)
-	g.pushConfig()
-	return g.Status(), nil
-}
+// SetCredential is refused: agentd holds the credential.
+func (g *Gate) SetCredential(kind, value string) (Status, error) { return Status{}, ErrCredentialManaged }
 
-// DeleteCredential removes the credential (stored and in the worker).
-func (g *Gate) DeleteCredential() (Status, error) {
-	if _, err := g.st.DB.Exec(`DELETE FROM settings WHERE key=?`, credSetting); err != nil {
-		return Status{}, err
-	}
-	g.mu.Lock()
-	g.cred, g.credStored, g.credProb = credential{}, stored{}, ""
-	g.mu.Unlock()
-	g.logf("aigate: credential deleted")
-	g.pushConfig()
-	return g.Status(), nil
-}
+// DeleteCredential is refused: agentd holds the credential.
+func (g *Gate) DeleteCredential() (Status, error) { return Status{}, ErrCredentialManaged }
 
 var modelRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.\-]{1,62}(\[1m\])?$`)
 
@@ -303,16 +261,9 @@ func dayStart(t time.Time) time.Time {
 // Status reports configuration and worker health without revealing the secret.
 func (g *Gate) Status() Status {
 	g.mu.Lock()
-	s := Status{Configured: g.cred.configured(), Model: g.model, LastCallAt: g.lastCallAt, LastError: g.lastError,
-		CredentialError: g.credProb}
-	if s.Configured {
-		s.Kind, s.Masked, s.UpdatedAt = g.cred.Kind, mask(g.cred.Value), g.credStored.UpdatedAt
-		if g.credStored.Enc == "aes-gcm" {
-			s.Storage = "encrypted"
-		} else {
-			s.Storage = "plain"
-			s.StorageNote = "CTG_SECRET_KEY is not set: the credential is stored unencrypted in the database"
-		}
+	s := Status{Configured: g.w != nil && g.w.info.Ready, Model: g.model, LastCallAt: g.lastCallAt, LastError: g.lastError}
+	if g.w != nil && g.w.info.Credential != "" {
+		s.Kind, s.Masked, s.Storage = "agentd", g.w.info.Credential, "agentd"
 	}
 	if g.w != nil {
 		info := g.w.info
@@ -333,12 +284,6 @@ func (g *Gate) noteCall(errText string) {
 	g.mu.Unlock()
 }
 
-// secretValue returns the credential value for scrubbing.
-func (g *Gate) secretValue() string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.cred.Value
-}
 
 // ---------- review ----------
 
@@ -469,7 +414,7 @@ func (g *Gate) errText(err error) string {
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
 	}
-	return truncRunes(scrub(err.Error(), g.secretValue()), 500)
+	return truncRunes(scrub(err.Error()), 500)
 }
 
 // sanitize clamps the model's numbers and drops suggestions that contradict the signal (a stop on
@@ -773,7 +718,8 @@ type TestResult struct {
 // Test makes a minimal model call through the worker to verify credential, proxy and model.
 func (g *Gate) Test(ctx context.Context) TestResult {
 	g.mu.Lock()
-	configured, online, ready, model := g.cred.configured(), g.w != nil, g.w != nil && g.w.info.Ready, g.model
+	online, ready, model := g.w != nil, g.w != nil && g.w.info.Ready, g.model
+	configured := online
 	proxyErr := ""
 	if g.w != nil {
 		proxyErr = g.w.info.ProxyError

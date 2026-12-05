@@ -14,7 +14,6 @@ import (
 // woken by the server with a model of its own, and its agent session can be restarted.
 func TestStandingChat(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.g.SetAgent(Agent{MCPURL: "http://127.0.0.1:1/mcp", MCPToken: "ctg_in_x"})
 	e.run(t)
 	w := e.dial(t, true)

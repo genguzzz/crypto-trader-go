@@ -75,13 +75,6 @@ class ResultMessage:
     api_error_status: int | None = None
 
 
-class ClaudeAgentOptions:
-    def __init__(self, **kw):
-        self.kw = kw
-        for k, v in kw.items():
-            setattr(self, k, v)
-
-
 @dataclass
 class State:
     messages: list = field(default_factory=list)
@@ -139,22 +132,41 @@ async def query(*, prompt, options=None, transport=None):
         raise state.raise_exc
 
 
+@dataclass
+class SdkMcpTool:
+    name: str
+    description: str
+    input_schema: Any
+    handler: Any
+
+
 def tool(name, description, schema):
     def wrap(fn):
-        fn.tool_name = name
-        return fn
+        return SdkMcpTool(name, description, schema, fn)
     return wrap
 
 
-def create_sdk_mcp_server(name, version="1.0.0", tools=None):
-    return {"type": "sdk", "name": name, "tools": [getattr(t, "tool_name", "") for t in tools or []]}
+async def agentd_query(prompt, options, inbox=None):
+    """agentd.query as the tests see it: options recorded; with an inbox, each steer becomes a further prompt."""
+    if inbox is None:
+        src = prompt
+    else:
+        async def stream():
+            yield {"type": "user", "message": {"role": "user", "content": prompt}}
+            while True:
+                t = await inbox.get()
+                if t is None:
+                    return
+                yield {"type": "user", "message": {"role": "user", "content": t}}
+        src = stream()
+    async for m in query(prompt=src, options=options):
+        yield m
 
 
 def install() -> State:
     """Register the fake as claude_agent_sdk and reset its state."""
     mod = types.ModuleType("claude_agent_sdk")
-    for name in ("TextBlock", "ToolUseBlock", "ToolResultBlock", "AssistantMessage", "UserMessage", "ResultMessage", "ClaudeAgentOptions", "query",
-                 "tool", "create_sdk_mcp_server"):
+    for name in ("TextBlock", "ToolUseBlock", "ToolResultBlock", "AssistantMessage", "UserMessage", "ResultMessage", "query", "tool"):
         setattr(mod, name, globals()[name])
     mod.__version__ = "0.0.test"
     sub = types.ModuleType("claude_agent_sdk.types")
@@ -162,5 +174,8 @@ def install() -> State:
     mod.types = sub
     sys.modules["claude_agent_sdk"] = mod
     sys.modules["claude_agent_sdk.types"] = sub
+    import agentd  # the model runs in agentd; tests replace its query with the fake run above
+
+    agentd.query = agentd_query
     state.messages, state.followups, state.raise_exc, state.calls = [], [], None, []
     return state

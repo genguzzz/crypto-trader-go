@@ -13,7 +13,6 @@ import (
 
 func TestChatStreamPersistResume(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.g.SetAgent(Agent{MCPURL: "http://127.0.0.1:1/mcp", MCPToken: "ctg_in_x"})
 	e.run(t)
 	w := e.dial(t, true)
@@ -96,7 +95,6 @@ func TestNotesRememberReplaceDelete(t *testing.T) {
 
 func TestChatInterruptedRetryNotify(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	notified := make(chan string, 2)
 	e.g.SetNotify(func(_ context.Context, text string) error { notified <- text; return nil })
 	e.run(t)
@@ -142,7 +140,6 @@ func TestChatInterruptedRetryNotify(t *testing.T) {
 // the chat's session, a busy chat refuses until its turn ends, and the end of a turn is reported.
 func TestWakeChat(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	done := make(chan int64, 4)
 	e.g.SetOnChatDone(func(id int64) { done <- id })
 	e.run(t)
@@ -187,7 +184,6 @@ func TestWakeChat(t *testing.T) {
 // keeps it queued.
 func TestSteerChat(t *testing.T) {
 	e := newEnv(t, Options{})
-	e.g.SetCredential(KindAPIKey, testKey)
 	e.run(t)
 	w := e.dial(t, true)
 	waitFor(t, "available", e.g.Available)

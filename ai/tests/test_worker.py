@@ -9,12 +9,14 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import agentd  # noqa: E402
 import llm  # noqa: E402
 import worker  # noqa: E402
 
-PROXY = "http://127.0.0.1:17080"
+agentd.AGENTD_TOKEN = "test-tenant-token"
 KEY = "sk-ant-api03-SECRETSECRETSECRET"
-CONFIG = {"type": "config", "credential": {"kind": "api_key", "value": KEY}, "model": "claude-sonnet-5"}
+CONFIG = {"type": "config", "model": "claude-sonnet-5"}
+CRED = "订阅 …7gAA"
 
 
 class FakeCalls:
@@ -43,31 +45,32 @@ class FakeCalls:
         finally:
             self.active -= 1
 
-    async def review(self, request, config, proxy):
-        await self._enter("review", request, config, proxy)
+    async def review(self, request, config):
+        await self._enter("review", request, config)
         return ({"action": "skip", "sizeScale": 0, "confidence": 0.6, "rationale": "r", "model": config["model"], "costUsd": 0.01,
                  "latencyMs": 5}, {"promptVersion": "review_v1"})
 
-    async def reflect(self, request, config, proxy):
-        await self._enter("reflect", request, config, proxy)
+    async def reflect(self, request, config):
+        await self._enter("reflect", request, config)
         return {"memory": "m", "promptVersion": "reflect_v1"}
 
-    async def test(self, config, proxy):
-        await self._enter("test", config, proxy)
+    async def test(self, config):
+        await self._enter("test", config)
         return {"reply": "OK"}
 
 
-def gate(ok=True, proxy=PROXY):
-    def check(p, timeout):
+def gate(ok=True):
+    async def check():
         if not ok:
-            raise RuntimeError("proxy check: HTTP 502")
-    return worker.ProxyGate(proxy, check=check, ok_interval=0.05, fail_interval=0.05)
+            raise RuntimeError("agentd health: HTTP 502")
+        return CRED
+    return worker.AgentdGate(check=check, ok_interval=0.05, fail_interval=0.05)
 
 
 class Harness:
     """A fake Go side: a Unix socket server the worker connects to."""
 
-    def __init__(self, g: worker.ProxyGate, calls: FakeCalls):
+    def __init__(self, g: worker.AgentdGate, calls: FakeCalls):
         self.dir = tempfile.mkdtemp(prefix="ctgai")
         self.path = os.path.join(self.dir, "ai.sock")
         self.conns: asyncio.Queue = asyncio.Queue()
@@ -117,6 +120,7 @@ class WorkerProtocol(unittest.TestCase):
                 self.assertEqual(hello["type"], "hello")
                 self.assertTrue(hello["ready"])
                 self.assertTrue(hello["proxyOk"])
+                self.assertEqual(hello["credential"], CRED)
                 h.send(CONFIG)
                 h.send({"type": "ping"})
                 self.assertEqual((await h.recv())["type"], "pong")
@@ -126,31 +130,35 @@ class WorkerProtocol(unittest.TestCase):
                 self.assertEqual(m["id"], "r1")
                 self.assertEqual(m["decision"]["action"], "skip")
                 self.assertEqual(m["meta"]["promptVersion"], "review_v1")
-                what, (req, cfg, proxy) = calls.seen[0]
-                self.assertEqual(proxy, PROXY)
-                self.assertEqual(cfg["credential"]["value"], KEY)
+                what, (req, cfg) = calls.seen[0]
+                self.assertEqual(cfg["model"], "claude-sonnet-5")
+                self.assertNotIn("credential", cfg)
                 h.send({"type": "test", "id": "t1"})
                 self.assertEqual(await h.recv(), {"id": "t1", "type": "result", "result": {"reply": "OK"}})
                 h.send({"type": "reflect", "id": "f1", "request": {"strategy": "s"}})
                 self.assertEqual((await h.recv())["result"]["memory"], "m")
         arun(t())
 
-    def test_missing_proxy_refuses(self):
+    def test_missing_token_refuses(self):
         async def t():
             calls = FakeCalls()
-            g = gate(proxy="")
-            await g.check_now()
-            async with Harness(g, calls) as h:
-                hello = await h.recv()
-                self.assertFalse(hello["ready"])
-                self.assertFalse(hello["proxyOk"])
-                self.assertIn("CTG_AI_PROXY", hello["proxyError"])
-                h.send(CONFIG)
-                for kind in ("review", "test", "reflect"):
-                    h.send({"type": kind, "id": kind})
-                    m = await h.recv()
-                    self.assertEqual(m, {"type": "error", "id": kind, "error": "no proxy configured"})
-                self.assertEqual(calls.seen, [])
+            agentd.AGENTD_TOKEN = ""
+            try:
+                g = gate()
+                await g.check_now()
+                async with Harness(g, calls) as h:
+                    hello = await h.recv()
+                    self.assertFalse(hello["ready"])
+                    self.assertFalse(hello["proxyOk"])
+                    self.assertIn("AGENTD_TOKEN", hello["proxyError"])
+                    h.send(CONFIG)
+                    for kind in ("review", "test", "reflect"):
+                        h.send({"type": kind, "id": kind})
+                        m = await h.recv()
+                        self.assertEqual(m, {"type": "error", "id": kind, "error": "AGENTD_TOKEN is not set"})
+                    self.assertEqual(calls.seen, [])
+            finally:
+                agentd.AGENTD_TOKEN = "test-tenant-token"
         arun(t())
 
     def test_failing_health_check_not_ready_then_recovers(self):
@@ -158,37 +166,27 @@ class WorkerProtocol(unittest.TestCase):
             calls = FakeCalls()
             state = {"ok": False}
 
-            def check(p, timeout):
+            async def check():
                 if not state["ok"]:
-                    raise RuntimeError("proxy check: HTTP 502")
-            g = worker.ProxyGate(PROXY, check=check, ok_interval=0.05, fail_interval=0.05)
+                    raise RuntimeError("agentd has no credential")
+                return CRED
+            g = worker.AgentdGate(check=check, ok_interval=0.05, fail_interval=0.05)
             async with Harness(g, calls) as h:
                 hello = await h.recv()
                 self.assertFalse(hello["ready"])
                 runner = asyncio.ensure_future(g.run())
                 st = await h.recv_type("status")
-                self.assertEqual(st, {"type": "status", "ready": False, "proxyOk": False, "proxyError": "proxy check: HTTP 502"})
+                self.assertEqual(st, {"type": "status", "ready": False, "proxyOk": False, "proxyError": "agentd has no credential", "credential": ""})
                 h.send(CONFIG)
                 h.send({"type": "review", "id": "r1"})
                 m = await h.recv_type("error")
-                self.assertIn("proxy not healthy", m["error"])
+                self.assertIn("agentd not usable", m["error"])
                 state["ok"] = True
                 st = await h.recv_type("status")
-                self.assertEqual(st, {"type": "status", "ready": True, "proxyOk": True, "proxyError": ""})
+                self.assertEqual(st, {"type": "status", "ready": True, "proxyOk": True, "proxyError": "", "credential": CRED})
                 h.send({"type": "review", "id": "r2"})
                 self.assertEqual((await h.recv_type("decision"))["id"], "r2")
                 runner.cancel()
-        arun(t())
-
-    def test_no_credential_refuses(self):
-        async def t():
-            g = gate()
-            await g.check_now()
-            async with Harness(g, FakeCalls()) as h:
-                await h.recv()
-                h.send({"type": "config", "credential": None, "model": "m"})
-                h.send({"type": "review", "id": "r"})
-                self.assertEqual((await h.recv())["error"], "no credential configured")
         arun(t())
 
     def test_concurrency_cancel_timeout(self):
@@ -219,12 +217,15 @@ class WorkerProtocol(unittest.TestCase):
                 self.assertEqual(m, {"type": "error", "id": "d1", "error": "timeout"})
         arun(t())
 
-    def test_errors_are_scrubbed_and_network_errors_recheck_proxy(self):
+    def test_errors_are_scrubbed_and_network_errors_recheck_agentd(self):
         async def t():
             calls = FakeCalls()
             calls.fail = llm.CallError("401 invalid key " + KEY + " via proxy", network=True)
             checks = []
-            g = worker.ProxyGate(PROXY, check=lambda p, t: checks.append(p), ok_interval=60, fail_interval=60)
+            async def check():
+                checks.append(1)
+                return CRED
+            g = worker.AgentdGate(check=check, ok_interval=60, fail_interval=60)
             async with Harness(g, calls) as h:
                 await h.recv()
                 runner = asyncio.ensure_future(g.run())
@@ -235,7 +236,7 @@ class WorkerProtocol(unittest.TestCase):
                 self.assertNotIn(KEY, m["error"])
                 self.assertIn("***", m["error"])
                 await asyncio.sleep(0.2)
-                self.assertGreaterEqual(len(checks), 2, "a network error must trigger an immediate proxy re-check")
+                self.assertGreaterEqual(len(checks), 2, "a network error must trigger an immediate agentd re-check")
                 runner.cancel()
         arun(t())
 
@@ -253,61 +254,10 @@ class WorkerProtocol(unittest.TestCase):
         arun(t())
 
 
-class ProxyCheck(unittest.TestCase):
-    def test_hello_uses_proxy_handler(self):
-        import urllib.request
-        seen = {}
-
-        class Resp:
-            status = 200
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        class Opener:
-            def open(self, url, timeout):
-                seen["url"], seen["timeout"] = url, timeout
-                return Resp()
-
-        orig = urllib.request.build_opener
-
-        def build(*handlers):
-            seen["proxies"] = handlers[0].proxies
-            return Opener()
-        urllib.request.build_opener = build
-        try:
-            worker.hello_through_proxy(PROXY)
-        finally:
-            urllib.request.build_opener = orig
-        self.assertEqual(seen["url"], "https://api.anthropic.com/api/hello")
-        self.assertEqual(seen["proxies"], {"http": PROXY, "https": PROXY})
-        self.assertEqual(seen["timeout"], 10.0)
-
-    def test_non_200_fails(self):
-        import urllib.request
-
-        class Resp:
-            status = 204
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        class Opener:
-            def open(self, url, timeout):
-                return Resp()
-        orig = urllib.request.build_opener
-        urllib.request.build_opener = lambda *h: Opener()
-        try:
-            with self.assertRaisesRegex(RuntimeError, "HTTP 204"):
-                worker.hello_through_proxy(PROXY)
-        finally:
-            urllib.request.build_opener = orig
+class AgentdLabel(unittest.TestCase):
+    def test_credential_label(self):
+        self.assertEqual(agentd.credential_label({"credential": {"set": True, "kind": "oauth", "last4": "7gAA"}}), "订阅 …7gAA")
+        self.assertEqual(agentd.credential_label({"credential": {"set": False}}), "")
 
 
 if __name__ == "__main__":

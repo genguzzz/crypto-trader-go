@@ -271,7 +271,7 @@ func (g *Gate) StartChat(in ChatInput) (int64, error) {
 		role = in.Role
 	}
 	g.mu.Lock()
-	ready := g.cred.configured() && g.w != nil && g.w.info.Ready
+	ready := g.w != nil && g.w.info.Ready
 	g.mu.Unlock()
 	if !ready {
 		return 0, ErrUnavailable
