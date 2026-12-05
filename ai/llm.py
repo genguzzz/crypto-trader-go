@@ -1,4 +1,4 @@
-"""Model calls: one stateless query per review / reflection / test, run by agentd (agentd.py: the host's shared
+"""Model calls: one stateless query per review / reflection / test, run by agentd (agentd_client: the host's shared
 Claude runtime, which holds the credential and sends every request through the residential proxy).
 
 Each call has no built-in tools, no MCP servers, no settings files and no session persistence. The model answers
@@ -87,7 +87,7 @@ async def run_query(prompt: str, options: dict) -> dict[str, Any]:
     """Run one query; returns {structured, text, model, cost, latency_ms, usage, num_turns, tool_calls, session_id}."""
     from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
 
-    import agentd
+    from agentd_client import client as agentd
 
     started = time.monotonic()
     out: dict[str, Any] = {"structured": None, "text": "", "model": "", "cost": 0.0, "usage": None,

@@ -3,7 +3,7 @@
 Protocol: NDJSON over $CTG_RUN_DIR/ai.sock (docs/trading-design.md §5 plus the additive messages
 documented in internal/aigate/worker.go). The worker connects (reconnecting with backoff), says
 hello, receives the model and the agent's tool endpoints in ``config`` messages and handles up to MAX_INFLIGHT
-calls concurrently. The model runs in agentd (agentd.py: the host's shared Claude runtime, which holds the
+calls concurrently. The model runs in agentd (agentd_client: the host's shared Claude runtime, which holds the
 credential and sends every request through the residential proxy); while agentd is unreachable or has no
 credential the worker reports itself not ready and refuses all calls.
 """
@@ -20,9 +20,9 @@ import sys
 import time
 from typing import Any, Awaitable, Callable
 
-import agentd
 import llm
-import mcp_http
+from agentd_client import client as agentd
+from agentd_client import mcp as mcp_http
 
 PROTOCOL = "1"
 MAX_INFLIGHT = 3
@@ -319,6 +319,7 @@ async def amain() -> None:
             loop.add_signal_handler(s, stop.set)
         except NotImplementedError:
             pass
+    mcp_http.SERVER_NAME = "ctg-agent"
     tasks = [asyncio.ensure_future(gate.run()), asyncio.ensure_future(worker.run_forever()), asyncio.ensure_future(mcp_http.serve())]
     await stop.wait()
     for t in tasks:

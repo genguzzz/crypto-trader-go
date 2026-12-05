@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import agentd  # noqa: E402
+from agentd_client import client as agentd  # noqa: E402
 import llm  # noqa: E402
 import worker  # noqa: E402
 

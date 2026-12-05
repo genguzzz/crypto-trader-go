@@ -174,7 +174,7 @@ def install() -> State:
     mod.types = sub
     sys.modules["claude_agent_sdk"] = mod
     sys.modules["claude_agent_sdk.types"] = sub
-    import agentd  # the model runs in agentd; tests replace its query with the fake run above
+    from agentd_client import client as agentd  # the model runs in agentd; tests replace its query with the fake run
 
     agentd.query = agentd_query
     state.messages, state.followups, state.raise_exc, state.calls = [], [], None, []

@@ -416,7 +416,7 @@ def build_chat_options(config: dict, chat: str, session: str, emit: Emit | None 
     """agentd query options for one chat turn and the token of its tool endpoint (mcp_http; close it after the turn).
     Our own tools (sandbox shell, memory, past chats) are served by this worker on loopback; ctg's data tools by
     ctg itself (its MCP endpoint, in-memory key from Go)."""
-    import mcp_http
+    from agentd_client import mcp as mcp_http
 
     agent = config.get("agent") or {}
     prompt, _ = llm.load_prompt(CHAT_PROMPT)
@@ -489,8 +489,8 @@ async def chat(msg: dict, config: dict, emit: Emit, inbox: Inbox | None = None) 
     from claude_agent_sdk import AssistantMessage, ResultMessage, ToolResultBlock, ToolUseBlock, UserMessage
     from claude_agent_sdk.types import StreamEvent
 
-    import agentd
-    import mcp_http
+    from agentd_client import client as agentd
+    from agentd_client import mcp as mcp_http
 
     chat_id = str(msg.get("chatId") or "")
     text = str(msg.get("message") or "")

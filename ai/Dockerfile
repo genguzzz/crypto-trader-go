@@ -1,6 +1,6 @@
 # AI worker (Claude Agent SDK). Build context: ai/.
 # The claude-agent-sdk wheel bundles the Claude Code CLI binary, so no Node.js is needed.
-# The model runs in agentd on the host (agentd.py); the SDK is here for its message types and tool decorator.
+# The model runs in agentd on the host (package agentd-client); the SDK is here for its message types and tool decorator.
 # Runs as uid 65532 with network_mode: host (agentd on 127.0.0.1:8795, our tool endpoint on 127.0.0.1:8687);
 # the only other I/O is the Unix socket in $CTG_RUN_DIR shared with the ctg container and the chat agent's
 # sandbox socket in /run/sbx.
@@ -20,7 +20,7 @@ ENV CTG_RUN_DIR=/run/ctg \
     CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK=1
 
 WORKDIR /app
-COPY --chown=0:0 worker.py llm.py contextpack.py agent.py agentd.py mcp_http.py /app/
+COPY --chown=0:0 worker.py llm.py contextpack.py agent.py /app/
 COPY --chown=0:0 prompts /app/prompts
 COPY --chown=0:0 agent /app/agent
 

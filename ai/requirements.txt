@@ -1,2 +1,4 @@
 # The wheel is platform-specific and bundles the Claude Code CLI (2.1.286 for this version).
 claude-agent-sdk==0.2.163
+# agentd client (the model runs in agentd, the host's shared Claude runtime) + its MCP endpoint's server
+agentd-client[mcp] @ https://github.com/genguzzz/agentd/archive/refs/tags/v0.1.0.tar.gz#subdirectory=clients/python
