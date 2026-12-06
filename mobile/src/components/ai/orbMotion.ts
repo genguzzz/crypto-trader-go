@@ -8,9 +8,9 @@
 // - Move: between "above the tab bar, centred" and "bottom-right corner, a little smaller", x, y and size spring
 //   together; nothing jumps.
 //
-// The state is module-level on purpose: on iOS the orb sits in a FullWindowOverlay that is re-created on every
-// navigation (so it stays above native sheets), and a component-level value would restart in its final state on
-// each mount, which made the orb pop in and out without animation.
+// The state is module-level on purpose: the orb's component can be re-created while the motion runs (mediahub
+// re-attaches its FullWindowOverlay per page to stay above native sheets), and a component-level value would
+// restart in its final state on each mount, which made the orb pop in and out without animation.
 import { Animated, Easing, Platform, useWindowDimensions } from "react-native";
 import { useEffect } from "react";
 
