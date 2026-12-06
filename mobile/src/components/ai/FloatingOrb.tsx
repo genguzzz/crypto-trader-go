@@ -8,6 +8,7 @@ import { router, usePathname } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Orb } from "@/components/ai/Orb";
+import { orbExit, useOrbMotion } from "@/components/ai/orbMotion";
 import { toast } from "@/components/ui";
 import { newChat, send, setContext, useAiSelect } from "@/lib/ai";
 import { colors, fs, tnum } from "@/lib/theme";
@@ -21,6 +22,7 @@ const TAB_ROUTES = new Set(["/", "/trade"]);
 const HIDDEN = [/^\/ai/, /^\/chart\//, /^\/settings/, /^\/diagnostics/];
 
 function open(pathname: string) {
+  orbExit(); // shrink away while the sheet rises (components/ai/orbMotion.ts)
   const m = /^\/instrument\/([A-Z0-9]+-USDT-SWAP)/i.exec(pathname);
   if (m) setContext(m[1].toUpperCase());
   router.push("/ai");
@@ -49,15 +51,12 @@ export function FloatingOrb() {
   // The orb keeps one absolute anchor and moves by translateY, springing between "above the tab bar"
   // and "near the bottom" as the bar comes and goes (web: transition on the wrapper).
   const base = insets.bottom + 18;
-  const lift = TAB_ROUTES.has(pathname) ? 49 - 4 : 0; // tab bar ≈ 49 pt
-  const [y] = useState(() => new Animated.Value(-lift));
-  const [show] = useState(() => new Animated.Value(hidden ? 0 : 1));
-  useEffect(() => {
-    Animated.spring(y, { toValue: -lift, useNativeDriver: true, damping: 18, stiffness: 180, mass: 0.9 }).start();
-  }, [lift, y]);
-  useEffect(() => {
-    Animated.timing(show, { toValue: hidden ? 0 : 1, duration: hidden ? 160 : 240, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
-  }, [hidden, show]);
+  // tab pages: centred above the tab bar; other pages: the bottom-right corner, a little smaller, so it doesn't sit
+  // on the middle of the content. Enter / exit / move: components/ai/orbMotion.ts (shared with bookhub and
+  // mediahub / OKX Helper).
+  const onTab = TAB_ROUTES.has(pathname);
+  const lift = onTab ? 49 - 4 : 0; // tab bar ≈ 49 pt (the voice capsule sits above the orb)
+  const wrap = useOrbMotion({ hidden, docked: onTab, size: SIZE, bottom: base });
 
   // press feedback (web: transform .28s cubic-bezier(.3,1.6,.5,1)); follows the voice level while recording
   const target = rec ? 1.22 + talk.level * 0.18 : talk.phase === "arming" ? 0.92 : 1;
@@ -77,7 +76,6 @@ export function FloatingOrb() {
   }, [rec, ripple]);
 
   const capsuleBottom = base + lift + SIZE + 40;
-  const showScale = show.interpolate({ inputRange: [0, 1], outputRange: [0.6, 1] });
 
   return (
     <>
@@ -102,7 +100,7 @@ export function FloatingOrb() {
         </View>
       ) : null}
 
-      <Animated.View pointerEvents={hidden ? "none" : "box-none"} style={{ position: "absolute", left: 0, right: 0, bottom: base, alignItems: "center", zIndex: 41, opacity: show, transform: [{ translateY: y }, { scale: showScale }] }}>
+      <Animated.View pointerEvents={hidden ? "none" : "box-none"} style={wrap}>
         <View {...talk.handlers} accessibilityRole="button" accessibilityLabel="AI 助手：点按打开，长按说话" style={{ width: SIZE, height: SIZE, alignItems: "center", justifyContent: "center" }}>
           {rec
             ? [Animated.modulo(ripple, 1), Animated.modulo(Animated.add(ripple, 0.5), 1)].map((p, i) => (

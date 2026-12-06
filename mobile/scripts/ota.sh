@@ -10,6 +10,13 @@
 # Roll back: delete the newest update dir on the server; the previous one is served again.
 set -e
 cd "$(dirname "$0")/.."
+# Expo ships only an x86-64 hermesc for Linux; on arm64 hosts run it through qemu-user.
+HC=node_modules/hermes-compiler/hermesc/linux64-bin/hermesc
+if [ "$(uname -m)" = aarch64 ] && [ -f "$HC" ] && head -c 4 "$HC" | grep -q ELF; then
+  command -v qemu-x86_64-static >/dev/null || { echo "qemu-x86_64-static is needed to run hermesc" >&2; exit 1; }
+  mv "$HC" "$HC.x86_64"
+  printf '#!/bin/sh\nexec qemu-x86_64-static "$(dirname "$0")/hermesc.x86_64" "$@"\n' > "$HC"; chmod +x "$HC"
+fi
 MESSAGE="${1:-$(git log -1 --format=%s)}"
 HOST="${CTG_HOST:-ctg-prod}"
 DIR="${CTG_DIR:-/opt/ctg}/data/mobile/updates"
